@@ -1,0 +1,5 @@
+build/
+imgproc
+samples/output/*.png
+*.o
+
