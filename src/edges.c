@@ -2,111 +2,98 @@
 #include <math.h>
 #include "image.h"
 
-static int clamp(int value) {
-    if (value < 0)   return 0;
-    if (value > 255) return 255;
-    return value;
+static int clamp(int v) {
+    return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
 /*
- * to_grayscale — конвертирует RGB изображение в grayscale.
- *
- * Возвращает новое изображение с channels=1.
- * Формула учитывает восприятие человеческого глаза:
- * зелёный воспринимается ярче всего, синий — темнее всего.
+ * to_grayscale — конвертирует RGB → grayscale (1 канал).
+ * Формула учитывает восприятие глаза: зелёный ярче, синий темнее.
  */
 static Image *to_grayscale(const Image *src) {
     Image *gray = image_create(src->width, src->height, 1);
     if (!gray) return NULL;
 
-    for (int y = 0; y < src->height; y++) {
+    for (int y = 0; y < src->height; y++)
         for (int x = 0; x < src->width; x++) {
             int r = PIXEL(src, x, y, 0);
             int g = PIXEL(src, x, y, 1);
             int b = PIXEL(src, x, y, 2);
-
-            /* Взвешенная сумма каналов */
-            int value = (int)(0.299f*r + 0.587f*g + 0.114f*b);
-            PIXEL(gray, x, y, 0) = (uint8_t)clamp(value);
+            PIXEL(gray, x, y, 0) = clamp((int)(0.299f*r + 0.587f*g + 0.114f*b));
         }
-    }
-
     return gray;
 }
 
 /*
- * filter_edges — находит границы оператором Собеля.
+ * filter_edges — детекция границ оператором Собеля через filter_convolve().
  *
- * Алгоритм:
- *   1. Переводим в grayscale
- *   2. Применяем ядро Собеля по X и по Y
- *   3. Итог = sqrt(Gx² + Gy²), зажатый в 0..255
- *
- * Возвращает RGB изображение (серое, но трёхканальное)
- * чтобы его можно было сохранить как обычный PNG.
+ * Шаг 1: RGB → grayscale
+ * Шаг 2: filter_convolve(gray, sobel_x) → gx_img  (горизонтальные края)
+ * Шаг 3: filter_convolve(gray, sobel_y) → gy_img  (вертикальные края)
+ * Шаг 4: magnitude = sqrt(gx² + gy²) для каждого пикселя
+ * Шаг 5: записываем magnitude в RGB (серое изображение)
  */
 Image *filter_edges(const Image *src) {
-    /* Шаг 1: grayscale */
+
+    /* Шаг 1 */
     Image *gray = to_grayscale(src);
     if (!gray) return NULL;
 
-    /* Создаём выходное изображение — RGB чтобы PNG сохранился нормально */
-    Image *dst = image_create(src->width, src->height, 3);
-    if (!dst) { image_free(gray); return NULL; }
-
     /*
      * Ядра Собеля.
-     * Gx реагирует на перепады слева-направо (вертикальные линии).
-     * Gy реагирует на перепады сверху-вниз (горизонтальные линии).
+     * sobel_x реагирует на вертикальные границы (перепад слева-направо).
+     * sobel_y реагирует на горизонтальные границы (перепад сверху-вниз).
      */
-    int Gx[3][3] = {
-        {-1,  0,  1},
-        {-2,  0,  2},
-        {-1,  0,  1}
+    float sobel_x[9] = {
+        -1,  0,  1,
+        -2,  0,  2,
+        -1,  0,  1
     };
-    int Gy[3][3] = {
-        {-1, -2, -1},
-        { 0,  0,  0},
-        { 1,  2,  1}
+    float sobel_y[9] = {
+        -1, -2, -1,
+         0,  0,  0,
+         1,  2,  1
     };
 
-    /* Шаг 2 и 3: применяем оба ядра и вычисляем magnitude */
-    for (int y = 0; y < gray->height; y++) {
-        for (int x = 0; x < gray->width; x++) {
-            float gx = 0.0f;
-            float gy = 0.0f;
+    /* Шаги 2 и 3: два независимых прохода свёртки */
+    Image *gx_img = filter_convolve(gray, sobel_x, 3);
+    Image *gy_img = filter_convolve(gray, sobel_y, 3);
+    image_free(gray); /* grayscale больше не нужен */
 
-            /* Свёртка с каждым из двух ядер */
-            for (int ky = -1; ky <= 1; ky++) {
-                for (int kx = -1; kx <= 1; kx++) {
-                    int nx = x + kx;
-                    int ny = y + ky;
+    if (!gx_img || !gy_img) {
+        image_free(gx_img);
+        image_free(gy_img);
+        return NULL;
+    }
 
-                    /* Граничные условия */
-                    if (nx < 0) nx = 0;
-                    if (ny < 0) ny = 0;
-                    if (nx >= gray->width)  nx = gray->width  - 1;
-                    if (ny >= gray->height) ny = gray->height - 1;
+    /* Шаги 4 и 5: вычисляем силу границы и пишем в RGB */
+    Image *dst = image_create(src->width, src->height, 3);
+    if (!dst) {
+        image_free(gx_img);
+        image_free(gy_img);
+        return NULL;
+    }
 
-                    int pixel = PIXEL(gray, nx, ny, 0);
-                    gx += pixel * Gx[ky + 1][kx + 1];
-                    gy += pixel * Gy[ky + 1][kx + 1];
-                }
-            }
-
+    for (int y = 0; y < src->height; y++) {
+        for (int x = 0; x < src->width; x++) {
             /*
-             * Сила границы = длина вектора градиента.
-             * sqrtf из math.h — поэтому в Makefile нужен -lm.
+             * gx_img и gy_img — одноканальные (grayscale).
+             * Берём канал 0.
              */
-            int magnitude = clamp((int)sqrtf(gx*gx + gy*gy));
+            float vx = PIXEL(gx_img, x, y, 0);
+            float vy = PIXEL(gy_img, x, y, 0);
 
-            /* Записываем в все три канала — получается серый RGB */
-            PIXEL(dst, x, y, 0) = magnitude;
-            PIXEL(dst, x, y, 1) = magnitude;
-            PIXEL(dst, x, y, 2) = magnitude;
+            /* Длина вектора градиента = сила границы */
+            int mag = clamp((int)sqrtf(vx*vx + vy*vy));
+
+            /* Пишем одинаковое значение во все 3 канала → серый PNG */
+            PIXEL(dst, x, y, 0) = mag;
+            PIXEL(dst, x, y, 1) = mag;
+            PIXEL(dst, x, y, 2) = mag;
         }
     }
 
-    image_free(gray);
+    image_free(gx_img);
+    image_free(gy_img);
     return dst;
 }
